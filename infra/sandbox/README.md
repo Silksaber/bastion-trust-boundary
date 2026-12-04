@@ -10,9 +10,11 @@ Its isolation is proved by an adversarial test, not by a configuration review
 
 ```
 infra/sandbox/
-├── Dockerfile           the scanner image: six analysers and all of their threat data
+├── Dockerfile           the scanner image: six analysers, the runtime watch, and their threat data
 ├── minimal.Dockerfile   the same entrypoint without the analysers, for the isolation test
 ├── entrypoint.py        the only process the sandbox starts
+├── refresh-db.sh        fetches the Trivy and OSV databases; the build and the refresh run it
+├── advisory/            the runtime watch (the seventh scanner) and its advisory file
 └── seccomp.json         the syscall allow-list, as a reviewable document
 ```
 
@@ -82,9 +84,52 @@ threat data is therefore baked into the image at build time:
 | Gitleaks, Checkov | their rules ship inside the tools |
 
 **The consequence is worth stating rather than discovering.** An image is only as
-current as the day it was built. Refreshing threat data is an image rebuild; the build
-date is recorded at `/opt/bastion/BUILD_DATE`, and the worker stores each tool's
+current as the day it was built, unless the advisory watch refreshes it (below). The
+build date is recorded at `/opt/bastion/BUILD_DATE`, and the worker stores each tool's
 version on every `scanner_runs` row, so a stale scan is visible rather than silent.
+
+### The refresh, and the `base` tag (ADR-068)
+
+`refresh-db.sh` fetches the Trivy database and OSV-Scanner's per-ecosystem databases.
+The Dockerfile runs it at build time, and with `ADVISORY_WATCH_ENABLED=true` the worker
+runs **the same script** every six hours instead of rebuilding:
+
+1. a throwaway container starts from `bastion-sandbox:base` with `/bin/sh` and the
+   script as its only argument, built by `refresh_argv` and nothing else: no `-i`, no
+   mount, no environment, no workspace;
+2. the worker copies in the runtime advisory file (`advisory/runtime-advisories.json`,
+   built from NVD, KEV and CNA data) and commits the container as a new image;
+3. that image must find the planted canary with Trivy, OSV and the runtime watch
+   before it is tagged as `SCAN_SANDBOX_IMAGE`. A refresh that fails any step leaves
+   the promoted image as it was.
+
+`make sandbox-image` tags the build as both `bastion-sandbox:latest` and
+`bastion-sandbox:base`. **`base` is never promoted onto**: every refresh starts from it,
+so a refresh cannot bake yesterday's database into today's. One image serves every
+scan, so a weekly scan never runs an older database than the watch did.
+
+**The refresh container is not a sandbox.** It has the network and root, because it
+downloads databases; it never sees customer data, takes no input and has no mount. The
+sandbox profile is unchanged, and the two argv builders are separate functions with
+separate tests.
+
+OSV-Scanner only downloads the ecosystems it is shown, so the script seeds one lockfile
+per ecosystem the OSV adapter reads and then checks that every database arrived. A
+missing one is not a smaller database: OSV-Scanner exits on any repository holding that
+ecosystem's lockfile and the run loses every OSV result. The NuGet, Hex and Pub seeds
+were added after the recall corpus found exactly that on a `packages.lock.json`.
+
+### The seventh scanner: the runtime watch
+
+`advisory/runtime_watch.py` reads the runtime a repository pins (Dockerfile `FROM`
+lines, compose `image:`, `.nvmrc`, `.python-version`, `.tool-versions`, `global.json`,
+the `go` line of `go.mod`, literal versions in setup actions) and matches an **exact**
+version against the advisory file. A floating tag (`php:8.3`, `node:lts`, a digest, a
+build argument) is recorded as inexact and never matched: the page says "can't tell"
+for it, with the step that settles it. It is standard-library Python, runs inside the
+sandbox like every other scanner, and its adapter is `bastion_scanners.runtime`. Until a
+refresh has written the advisory file, a repository with an exact pin is reported as
+partial coverage rather than as clear.
 
 ---
 

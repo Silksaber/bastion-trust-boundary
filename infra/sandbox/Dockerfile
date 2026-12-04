@@ -121,37 +121,16 @@ RUN set -eux; \
     echo "rules: $(find /opt/bastion/semgrep-rules -name '*.yaml' | wc -l)"
 
 # --- Offline threat data ----------------------------------------------------
-RUN set -eux; \
-    TRIVY_CACHE=/tmp/trivy-cache; \
-    trivy --cache-dir "${TRIVY_CACHE}" image --download-db-only; \
-    mkdir -p /opt/bastion/trivy-db; \
-    cp "${TRIVY_CACHE}/db/trivy.db" "${TRIVY_CACHE}/db/metadata.json" /opt/bastion/trivy-db/; \
-    rm -rf "${TRIVY_CACHE}"
+# The Trivy and OSV databases are fetched by `refresh-db.sh` rather than inline, so the
+# same steps can refresh a running image from `bastion-sandbox:base` without a rebuild.
+# The build runs the script here, at the point those two layers used to sit; the
+# Kubescape library is still downloaded below.
+COPY refresh-db.sh /opt/bastion/refresh-db.sh
+RUN sh /opt/bastion/refresh-db.sh
 
 RUN set -eux; \
     mkdir -p /opt/bastion/kubescape-artifacts; \
     kubescape download artifacts --output /opt/bastion/kubescape-artifacts
-
-# OSV-Scanner downloads a per-ecosystem database, and it only downloads the ecosystems
-# it can see in front of it. The seed directory below exists purely to name them: one
-# manifest per ecosystem we support, containing one package each. Without it the image
-# would ship a database covering whatever happened to be in the last thing built.
-RUN set -eux; \
-    mkdir -p /tmp/osv-seed; \
-    cd /tmp/osv-seed; \
-    printf 'flask==0.12.2\n' > requirements.txt; \
-    printf '{"name":"seed","lockfileVersion":2,"packages":{"node_modules/lodash":{"version":"4.17.15"}}}\n' > package-lock.json; \
-    printf 'module seed\n\ngo 1.21\n\nrequire github.com/gin-gonic/gin v1.6.0\n' > go.mod; \
-    printf 'GEM\n  specs:\n    rack (2.0.6)\n\nDEPENDENCIES\n  rack\n' > Gemfile.lock; \
-    printf '[[package]]\nname = "time"\nversion = "0.1.44"\n' > Cargo.lock; \
-    printf '{"packages":[{"name":"guzzlehttp/guzzle","version":"6.5.0"}]}\n' > composer.lock; \
-    printf '<project><modelVersion>4.0.0</modelVersion><groupId>seed</groupId><artifactId>seed</artifactId><version>1</version><dependencies><dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency></dependencies></project>\n' > pom.xml; \
-    OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/opt/bastion/osv-db \
-      osv-scanner scan source --offline-vulnerabilities --download-offline-databases \
-      --format json -r /tmp/osv-seed > /dev/null 2>&1 || true; \
-    rm -rf /tmp/osv-seed; \
-    test -d /opt/bastion/osv-db/osv-scalibr; \
-    du -sh /opt/bastion/osv-db
 
 # The two Stage 4 additions sit here, after the threat-data downloads, so adding
 # them reuses every expensive cached layer above instead of invalidating it. A
@@ -283,6 +262,13 @@ COPY rules/ /opt/bastion/semgrep-rules/
 # imports or executes customer code — it parses. `understand/extract.py` is invoked as
 # `python3 /opt/bastion/understand/extract.py <repo_dir> <out_dir>`.
 COPY understand/ /opt/bastion/understand/
+
+# The runtime watch (ADR-068). `advisory/runtime_watch.py` reads the files that pin a
+# language runtime or server image and matches exact versions against
+# `runtime-advisories.json`. The baked file is empty: the database refresh writes the
+# real one into each refreshed image, and an empty file makes the script say
+# `available: false` rather than claim nothing is affected.
+COPY advisory/ /opt/bastion/advisory/
 
 # --- The entrypoint ---------------------------------------------------------
 COPY entrypoint.py /opt/bastion/entrypoint.py
